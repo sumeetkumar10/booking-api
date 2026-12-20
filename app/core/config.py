@@ -37,12 +37,21 @@ class Settings(BaseSettings):
 
     cors_origins: Annotated[list[str], NoDecode] = []
 
+    # Larger request bodies get 413 before they are read and parsed (default 1 MiB).
+    max_request_body_bytes: int = Field(default=1_048_576, gt=0)
+
     # Brute-force protection for the auth endpoints. Counters live in process memory.
     rate_limit_enabled: bool = True
     rate_limit_max_keys_per_scope: int = Field(default=100_000, gt=0)
+    # IPv6 clients are counted per network of this prefix length (one subscriber's /64).
+    rate_limit_ipv6_prefix: int = Field(default=64, ge=32, le=128)
     rate_limit_login_per_ip: int = Field(default=10, gt=0)
     rate_limit_login_per_ip_window_seconds: int = Field(default=60, gt=0)
-    rate_limit_login_per_account: int = Field(default=5, gt=0)
+    # Failed logins per (account, client IP): the strict limit against guessing.
+    rate_limit_login_per_account_ip: int = Field(default=5, gt=0)
+    rate_limit_login_per_account_ip_window_seconds: int = Field(default=900, gt=0)
+    # Logins per account from all IPs together: the looser cap against distributed guessing.
+    rate_limit_login_per_account: int = Field(default=50, gt=0)
     rate_limit_login_per_account_window_seconds: int = Field(default=900, gt=0)
     rate_limit_register_per_ip: int = Field(default=5, gt=0)
     rate_limit_register_per_ip_window_seconds: int = Field(default=3600, gt=0)
@@ -66,6 +75,13 @@ class Settings(BaseSettings):
     @property
     def login_ip_rate_limit(self) -> RateLimit:
         return RateLimit(self.rate_limit_login_per_ip, self.rate_limit_login_per_ip_window_seconds)
+
+    @property
+    def login_account_ip_rate_limit(self) -> RateLimit:
+        return RateLimit(
+            self.rate_limit_login_per_account_ip,
+            self.rate_limit_login_per_account_ip_window_seconds,
+        )
 
     @property
     def login_account_rate_limit(self) -> RateLimit:
