@@ -1,4 +1,5 @@
 import logging
+import secrets
 
 import pytest
 
@@ -12,7 +13,7 @@ def make_settings(environment: Environment, **overrides: object) -> Settings:
     return Settings(
         _env_file=None,  # type: ignore[call-arg]
         environment=environment,
-        jwt_secret_key="unit-test-secret-key-that-is-long-enough",  # type: ignore[arg-type]
+        jwt_secret_key=secrets.token_urlsafe(48),  # type: ignore[arg-type]
         **overrides,  # type: ignore[arg-type]
     )
 

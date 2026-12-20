@@ -12,7 +12,8 @@ A REST API for booking shared resources (rooms, desks, equipment) by time slot. 
 ## Quickstart (Docker)
 
 ```bash
-cp .env.example .env          # then set JWT_SECRET_KEY to a long random string
+cp .env.example .env          # then set JWT_SECRET_KEY (the app refuses the placeholder):
+                              # python -c "import secrets; print(secrets.token_urlsafe(48))"
 docker compose up --build -d  # db → migrate (one-shot) → api
 docker compose exec api python -m app.cli create-admin --email admin@example.com
 open http://localhost:8000/docs   # not served with ENVIRONMENT=production
@@ -122,11 +123,14 @@ All paths except health are under `/api/v1`. List endpoints accept `limit` (≤1
 
 See [.env.example](.env.example). `JWT_SECRET_KEY` is required and must be at least 32 characters. Other settings: `DATABASE_URL`, `TEST_DATABASE_URL`, token lifetimes, booking limits, `CORS_ORIGINS` (comma-separated) and the `RATE_LIMIT_*` settings (`RATE_LIMIT_ENABLED=false` turns rate limiting off).
 
-`ENVIRONMENT` is `local` (default), `test` or `production`. With `ENVIRONMENT=production`:
+In every environment except `test`, the app refuses to start with a `JWT_SECRET_KEY` committed to this repository: the placeholder from `.env.example`, the CI secret or a test secret (also when wrapped in quotes or whitespace). Anyone who has read the repo could sign tokens with them.
 
-- The app refuses to start while `JWT_SECRET_KEY` is still the placeholder from `.env.example`, or while `CORS_ORIGINS` is empty or contains `*`. All problems are reported at once. Migrations and the CLI load the same settings, so a misconfigured deploy fails at the `migrate` step, before the API starts.
+`ENVIRONMENT` is `local` (default), `test` or `production`. The Docker image sets `ENVIRONMENT=production`, so a container started without it gets the production checks; a value from `.env` or the environment overrides it. With `ENVIRONMENT=production`:
+
+- The app refuses to start while `CORS_ORIGINS` is empty or has an entry that is not written exactly as a browser sends it in the `Origin` header, because entries are compared as exact strings. Each entry must be lowercase `scheme://host[:port]` with scheme `http` or `https`: no path, trailing slash, query, wildcard, credentials, default port (`:443`/`:80`) or empty or zero-padded port. Hosts must be ASCII (punycode `xn--…` for internationalized names) or a canonical IP address (`[::1]`, not `[0:0::1]`). `*` and `null` are refused. The error suggests the correct form where there is one.
 - `/docs`, `/redoc` and `/openapi.json` are not served (404).
-- Configuration errors never echo the settings' values, so secrets and the database password stay out of the logs.
+
+In every environment, all configuration problems are reported at once, and configuration errors never echo the settings' values (`hide_input_in_errors`), so secrets and the database password stay out of the logs. Migrations and the CLI load the same settings, so a misconfigured deploy fails at the `migrate` step, before the API starts.
 
 ## Testing
 
