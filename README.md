@@ -127,7 +127,7 @@ In every environment except `test`, the app refuses to start with a `JWT_SECRET_
 
 `ENVIRONMENT` is `local` (default), `test` or `production`. The Docker image sets `ENVIRONMENT=production`, so a container started without it gets the production checks; a value from `.env` or the environment overrides it. With `ENVIRONMENT=production`:
 
-- The app refuses to start while `CORS_ORIGINS` is empty or has an entry that is not an exact origin. Each entry must be lowercase `scheme://host[:port]` with scheme `http` or `https`, and no path, trailing slash, query, wildcard, credentials or default port (`:443`/`:80`), because browsers send the origin in that form and it is compared as an exact string. `*` and `null` are refused.
+- The app refuses to start while `CORS_ORIGINS` is empty or has an entry that is not written exactly as a browser sends it in the `Origin` header, because entries are compared as exact strings. Each entry must be lowercase `scheme://host[:port]` with scheme `http` or `https`: no path, trailing slash, query, wildcard, credentials, default port (`:443`/`:80`) or empty or zero-padded port. Hosts must be ASCII (punycode `xn--…` for internationalized names) or a canonical IP address (`[::1]`, not `[0:0::1]`). `*` and `null` are refused. The error suggests the correct form where there is one.
 - `/docs`, `/redoc` and `/openapi.json` are not served (404).
 
 In every environment, all configuration problems are reported at once, and configuration errors never echo the settings' values (`hide_input_in_errors`), so secrets and the database password stay out of the logs. Migrations and the CLI load the same settings, so a misconfigured deploy fails at the `migrate` step, before the API starts.

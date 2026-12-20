@@ -1,5 +1,7 @@
 import re
 import secrets
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -12,9 +14,11 @@ from app.core.config import (
     Environment,
     InsecureSettingsError,
     Settings,
+    _canonical_host,
     cors_origin_problem,
 )
 from app.main import create_app
+from tests.conftest import TEST_JWT_SECRET
 
 # Generated per run: every secret committed to the repo is refused outside ENVIRONMENT=test.
 REAL_SECRET = secrets.token_urlsafe(48)
@@ -48,13 +52,55 @@ def test_env_example_uses_the_placeholder() -> None:
     assert PLACEHOLDER_JWT_SECRET in KNOWN_PUBLIC_JWT_SECRETS
 
 
-def test_ci_secret_is_known() -> None:
-    # A secret added to or changed in the CI workflow must be refused outside tests too.
-    found = re.findall(
-        r"^\s*JWT_SECRET_KEY:\s*(\S+)\s*$", CI_WORKFLOW.read_text(encoding="utf-8"), re.M
+# A JWT secret written into a committed file: an env-style assignment (.env files, YAML,
+# shell) or, in Python, a string literal assigned to a *SECRET* name or jwt_secret_key, or
+# wrapped in SecretStr(). Shorter values are refused by the length check anyway.
+COMMITTED_SECRET_PATTERNS = [
+    re.compile(r"JWT_SECRET_KEY\s*[=:]\s*[\"']?([^\s\"'#]{32,})"),
+    re.compile(r"\b(?:\w*SECRET\w*|jwt_secret_key)\s*=\s*[\"']([^\"'\s]{32,})[\"']"),
+    re.compile(r"SecretStr\(\s*[\"']([^\"'\s]{32,})[\"']"),
+]
+
+
+def tracked_files() -> list[Path]:
+    git = shutil.which("git")
+    if git is None or not (ROOT / ".git").exists():
+        pytest.skip("needs a git checkout to list the committed files")
+    result = subprocess.run(  # noqa: S603
+        [git, "ls-files", "-z"], cwd=ROOT, capture_output=True, check=True
     )
-    assert found
-    assert set(found) <= KNOWN_PUBLIC_JWT_SECRETS
+    return [ROOT / name for name in result.stdout.decode().split("\0") if name]
+
+
+def committed_secrets() -> dict[str, set[str]]:
+    """Each JWT secret found in a tracked file, with the files it appears in."""
+    found: dict[str, set[str]] = {}
+    for path in tracked_files():
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, FileNotFoundError, IsADirectoryError):
+            continue
+        for pattern in COMMITTED_SECRET_PATTERNS:
+            for secret in pattern.findall(text):
+                found.setdefault(secret, set()).add(str(path.relative_to(ROOT)))
+    return found
+
+
+def test_every_committed_secret_is_known() -> None:
+    # A secret committed anywhere (CI, .env.example, compose, tests) is public, so it must
+    # be refused outside tests: add it to KNOWN_PUBLIC_JWT_SECRETS.
+    found = committed_secrets()
+    unknown = {
+        secret: files for secret, files in found.items() if secret not in KNOWN_PUBLIC_JWT_SECRETS
+    }
+    assert not unknown, f"committed JWT secrets missing from KNOWN_PUBLIC_JWT_SECRETS: {unknown}"
+    # The scan must keep finding the known locations, or it has stopped working.
+    assert {PLACEHOLDER_JWT_SECRET, CI_SECRET, TEST_JWT_SECRET} <= found.keys()
+
+
+def test_test_fixture_secret_is_known() -> None:
+    # tests/conftest.py signs every test token with this; it is public like the others.
+    assert TEST_JWT_SECRET in KNOWN_PUBLIC_JWT_SECRETS
 
 
 def test_ci_runs_with_environment_test() -> None:
@@ -141,6 +187,10 @@ def test_production_requires_cors_origins(
         "https://app.example.com:8443",
         "http://127.0.0.1:8000",
         "http://[::1]:3000",
+        "http://[2001:db8::1]",
+        "https://xn--bcher-kva.example",
+        "https://a_b.example.com",
+        "http://localhost",
     ],
 )
 def test_valid_cors_origins(origin: str) -> None:
@@ -169,11 +219,41 @@ def test_valid_cors_origins(origin: str) -> None:
         ("https://App.Example.com", "must be lowercase"),
         ("https://app.example.com:443", "default port 443"),
         ("http://app.example.com:80", "default port 80"),
+        ("https://app.example.com:0443", "default port 443"),
+        # Accepted before but never sent by a browser in this form.
+        ("https://app.example.com:", "use 'https://app.example.com'"),
+        ("https://app.example.com:080", "use 'https://app.example.com:80'"),
+        ("http://[0:0::1]:3000", "use 'http://\\[::1\\]:3000'"),
+        ("https://app example.com", "valid host name"),
+        ("https://bücher.example", "punycode"),
+        ("https://app.example.com;x", "valid host name"),
+        ("https://app.example.com\\x", "valid host name"),
+        ("https://app.example.com.", "valid host name"),
+        ("https://app..example.com", "valid host name"),
+        ("http://0x7f.0.0.1", "valid host name"),
+        ("http://127.0.0.01", "valid host name"),
+        ("https://1.2.3", "valid host name"),
+        ("http://[::1%eth0]", "valid host name"),
+        ("http://[::g]", "not a valid origin|valid host name"),
     ],
 )
 def test_production_refuses_bad_cors_origin(origin: str, reason: str) -> None:
     with pytest.raises(InsecureSettingsError, match=reason):
         make_settings(Environment.PRODUCTION, cors_origins=f"https://ok.example.com,{origin}")
+
+
+@pytest.mark.parametrize(
+    ("host", "canonical"),
+    [
+        ("::g", None),
+        ("fe80::1%eth0", None),
+        ("0:0::1", "[::1]"),
+        ("app.example.com", "app.example.com"),
+    ],
+)
+def test_canonical_host(host: str, canonical: str | None) -> None:
+    # Hosts as urlsplit returns them; malformed IPv6 is normally rejected by urlsplit first.
+    assert _canonical_host(host) == canonical
 
 
 @pytest.mark.parametrize("environment", [Environment.LOCAL, Environment.TEST])

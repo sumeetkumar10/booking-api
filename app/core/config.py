@@ -1,3 +1,5 @@
+import ipaddress
+import re
 from enum import StrEnum
 from functools import lru_cache
 from typing import Annotated, Self
@@ -14,9 +16,9 @@ MIN_JWT_SECRET_LENGTH = 32
 # refused by name: anyone who has read the repo can sign tokens with it.
 PLACEHOLDER_JWT_SECRET = "change-me-to-a-long-random-string-of-at-least-32-chars"  # noqa: S105
 
-# Every JWT secret committed to this repository (.env.example, CI, tests). They are public,
-# so they are refused everywhere except ENVIRONMENT=test. Tests keep this list in step with
-# .env.example and the CI workflow.
+# Every JWT secret committed to this repository, now or in its history (.env.example, CI,
+# tests). They are public, so they are refused everywhere except ENVIRONMENT=test.
+# tests/unit/test_production_config.py fails if a secret is committed without being listed.
 KNOWN_PUBLIC_JWT_SECRETS = frozenset(
     {
         PLACEHOLDER_JWT_SECRET,
@@ -51,39 +53,74 @@ def normalize_secret(value: str) -> str:
 
 
 DEFAULT_PORTS = {"http": 80, "https": 443}
+# DNS-style hostname: ASCII letters, digits, '-' and '_' in non-empty dot-separated labels.
+_HOSTNAME = re.compile(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*")
+_IPV4_LAST_LABEL = re.compile(r"[0-9]+|0x[0-9a-f]*")
+
+
+def _canonical_host(host: str) -> str | None:
+    """The host as a browser writes it in the Origin header, or None if it is not valid.
+
+    `host` is urlsplit's lowercased hostname. IP addresses are compared in their canonical
+    form (browsers rewrite e.g. 0x7f.0.0.1 or [0:0::1]); names must already be ASCII
+    (punycode for internationalized domains).
+    """
+    if ":" in host:
+        try:
+            return f"[{ipaddress.IPv6Address(host).compressed}]" if "%" not in host else None
+        except ValueError:
+            return None
+    # As in the URL standard, a host whose last label is numeric is an IPv4 address.
+    if _IPV4_LAST_LABEL.fullmatch(host.rsplit(".", 1)[-1]):
+        try:
+            return str(ipaddress.IPv4Address(host))
+        except ValueError:
+            return None
+    return host if _HOSTNAME.fullmatch(host) else None
 
 
 def cors_origin_problem(origin: str) -> str | None:
     """Why this CORS origin is refused in production, or None if it is a valid origin.
 
     Starlette compares origins as exact strings and the API allows credentials, so each
-    entry must be a bare scheme://host[:port]: anything else never matches or is unsafe.
+    entry must be written exactly as a browser sends it in the Origin header: lowercase
+    scheme://host[:port], with no default port, path or trailing slash. Anything else
+    never matches (CORS silently fails) or is unsafe.
     """
     if origin == "*":
         return "'*' is not allowed (CORS is configured with credentials allowed)"
     if origin.lower() == "null":
         return "'null' is not allowed (sandboxed and file:// pages send Origin: null)"
+    if "*" in origin:
+        return f"{origin!r} contains '*'; wildcards are not supported, list each origin"
     try:
         parts = urlsplit(origin)
         port = parts.port
     except ValueError:
         return f"{origin!r} is not a valid origin"
-    if parts.scheme not in ("http", "https") or not parts.hostname:
+    if parts.scheme not in DEFAULT_PORTS or not parts.hostname:
         return f"{origin!r} must be scheme://host[:port] with scheme http or https"
-    if "*" in origin:
-        return f"{origin!r} contains '*'; wildcards are not supported, list each origin"
     if parts.path or parts.query or parts.fragment or "?" in origin or "#" in origin:
         return f"{origin!r} must not have a path, query or trailing slash"
     if parts.username is not None or parts.password is not None:
         return f"{origin!r} must not contain credentials"
+    if not parts.hostname.isascii():
+        return f"{origin!r} has a non-ASCII host; write it in punycode (xn--...)"
+    host = _canonical_host(parts.hostname)
+    if host is None:
+        return f"{origin!r} does not have a valid host name or IP address"
     if port == 0:
         return f"{origin!r} has an invalid port"
-    # Browsers send the origin lowercased and without the scheme's default port.
-    if origin != origin.lower():
-        return f"{origin!r} must be lowercase, as browsers send it"
+    canonical = f"{parts.scheme}://{host}"
+    if port is not None and port != DEFAULT_PORTS[parts.scheme]:
+        canonical += f":{port}"
+    if origin == canonical:
+        return None
     if port == DEFAULT_PORTS[parts.scheme]:
         return f"{origin!r} must leave out the default port {port}, as browsers do"
-    return None
+    if origin.lower() == canonical:
+        return f"{origin!r} must be lowercase, as browsers send it"
+    return f"{origin!r} is not written as browsers send it; use {canonical!r}"
 
 
 class Environment(StrEnum):
