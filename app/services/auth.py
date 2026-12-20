@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import uuid
 from datetime import timedelta
 
@@ -21,6 +22,15 @@ from app.repositories.refresh_token import RefreshTokenRepository
 from app.repositories.user import UserRepository
 from app.schemas.auth import TokenPair
 
+# Longest email the users table can hold (users.email is VARCHAR(320)); no account has more.
+MAX_EMAIL_LENGTH = 320
+LOGIN_ACCOUNT_SCOPE = "login:account"
+
+
+def login_account_key(email: str) -> str:
+    """Fixed-size rate-limit key for a login email, matched case-insensitively."""
+    return hashlib.sha256(email.strip().lower().encode()).hexdigest()
+
 
 class AuthService:
     def __init__(
@@ -39,7 +49,11 @@ class AuthService:
         self._rate_limiter = rate_limiter if settings.rate_limit_enabled else None
 
     async def login(self, email: str, password: str) -> TokenPair:
-        account_key = f"login:account:{email.strip().lower()}"
+        if len(email) > MAX_EMAIL_LENGTH:
+            # No account can match, so refuse before the limiter stores anything for it.
+            raise AuthenticationError("Invalid credentials", code="invalid_credentials")
+
+        account_key = login_account_key(email)
         await self._count_login_attempt(account_key)
 
         user = await self.users.get_by_email(email)
@@ -50,7 +64,7 @@ class AuthService:
             raise AuthenticationError("Invalid credentials", code="invalid_credentials")
 
         if self._rate_limiter is not None:
-            await self._rate_limiter.reset(account_key)
+            await self._rate_limiter.reset(LOGIN_ACCOUNT_SCOPE, account_key)
         if not user.is_active:
             raise PermissionDeniedError("Account is disabled", code="inactive_user")
 
@@ -68,7 +82,9 @@ class AuthService:
         """
         if self._rate_limiter is None:
             return
-        decision = await self._rate_limiter.hit(account_key, self.settings.login_account_rate_limit)
+        decision = await self._rate_limiter.hit(
+            LOGIN_ACCOUNT_SCOPE, account_key, self.settings.login_account_rate_limit
+        )
         if not decision.allowed:
             raise RateLimitedError(
                 "Too many login attempts for this account, try again later",

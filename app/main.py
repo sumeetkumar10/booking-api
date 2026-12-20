@@ -27,7 +27,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.state.engine = engine
     app.state.sessionmaker = create_sessionmaker(engine)
-    app.state.rate_limiter = InMemoryRateLimitStore(max_keys=settings.rate_limit_max_keys)
+    app.state.rate_limiter = InMemoryRateLimitStore(
+        max_keys_per_scope=settings.rate_limit_max_keys_per_scope
+    )
 
     if settings.cors_origins:
         app.add_middleware(

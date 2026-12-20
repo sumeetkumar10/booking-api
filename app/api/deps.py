@@ -57,7 +57,7 @@ def rate_limit_per_ip(
     async def dependency(request: Request, settings: AppSettings, limiter: RateLimiter) -> None:
         if not settings.rate_limit_enabled:
             return
-        decision = await limiter.hit(f"{scope}:ip:{client_ip(request)}", rule(settings))
+        decision = await limiter.hit(f"{scope}:ip", client_ip(request), rule(settings))
         if not decision.allowed:
             raise RateLimitedError(
                 "Too many requests, try again later", retry_after=decision.retry_after

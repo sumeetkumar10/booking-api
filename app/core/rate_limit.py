@@ -5,11 +5,15 @@ once the API runs as more than one process. The in-memory store keeps its counte
 process: they reset on restart and are not shared between workers or replicas.
 """
 
+import logging
 import math
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
+
+logger = logging.getLogger(__name__)
 
 type MonotonicClock = Callable[[], float]
 
@@ -25,15 +29,17 @@ class RateLimit:
 @dataclass(frozen=True, slots=True)
 class Decision:
     allowed: bool
-    retry_after: int  # seconds until the key's window resets; 0 when allowed
+    retry_after: int  # seconds until a retry can succeed; 0 when allowed
 
 
 class RateLimitStore(Protocol):
-    async def hit(self, key: str, rule: RateLimit) -> Decision:
+    """Counters grouped by scope (e.g. ``login:ip``); a key is unique within its scope."""
+
+    async def hit(self, scope: str, key: str, rule: RateLimit) -> Decision:
         """Count one hit for ``key`` if it is under the limit; refuse it otherwise."""
         ...
 
-    async def reset(self, key: str) -> None:
+    async def reset(self, scope: str, key: str) -> None:
         """Forget every hit recorded for ``key``."""
         ...
 
@@ -45,67 +51,88 @@ class _Window:
 
 
 class InMemoryRateLimitStore:
-    """Process-local fixed-window counters.
+    """Process-local fixed-window counters, bounded per scope.
 
     The methods never await while reading and updating a counter, so on one event loop
     each check-and-increment is atomic without a lock.
 
-    Memory is bounded: expired windows are swept regularly, and once ``max_keys`` live keys
-    exist the oldest window is evicted to make room for a new key.
+    Each scope holds at most ``max_keys_per_scope`` live windows. A live window is never
+    evicted to make room, because that would reset someone's counter, and flooding a scope
+    with new keys would then reopen guessing against an account. When a scope is full,
+    hits for keys it already tracks are still counted, and new keys are refused until a
+    window expires (fail closed). Scopes are separate, so filling one (e.g. with many
+    client IPs) cannot touch another (e.g. per-account counters).
+
+    Use one window length per scope: windows then expire in insertion order, so expired
+    entries are dropped from the front in O(1) each, without scanning the scope.
     """
 
     def __init__(
-        self,
-        *,
-        max_keys: int = 100_000,
-        sweep_interval_seconds: float = 60.0,
-        clock: MonotonicClock = time.monotonic,
+        self, *, max_keys_per_scope: int = 100_000, clock: MonotonicClock = time.monotonic
     ) -> None:
-        if max_keys < 1:
-            raise ValueError("max_keys must be at least 1")
-        self._entries: dict[str, _Window] = {}
-        self._max_keys = max_keys
-        self._sweep_interval = sweep_interval_seconds
+        if max_keys_per_scope < 1:
+            raise ValueError("max_keys_per_scope must be at least 1")
+        self._scopes: dict[str, OrderedDict[str, _Window]] = {}
+        self._max_keys = max_keys_per_scope
         self._now = clock
-        self._next_sweep = clock() + sweep_interval_seconds
+        self._full_scopes: set[str] = set()
 
     def __len__(self) -> int:
-        return len(self._entries)
+        return sum(len(entries) for entries in self._scopes.values())
 
-    async def hit(self, key: str, rule: RateLimit) -> Decision:
+    def size(self, scope: str) -> int:
+        return len(self._scopes.get(scope, ()))
+
+    async def hit(self, scope: str, key: str, rule: RateLimit) -> Decision:
         now = self._now()
-        self._maybe_sweep(now)
+        entries = self._scopes.setdefault(scope, OrderedDict())
+        self._drop_expired(entries, now)
 
-        window = self._entries.get(key)
-        if window is None or window.expires_at <= now:
-            self._entries.pop(key, None)  # re-insert at the end: dict order is window age
-            self._make_room()
-            self._entries[key] = _Window(count=1, expires_at=now + rule.window_seconds)
+        window = entries.get(key)
+        if window is not None and window.expires_at <= now:
+            del entries[key]  # expired, but behind a longer window: only with mixed windows
+            window = None
+
+        if window is None:
+            if len(entries) >= self._max_keys:
+                return self._refuse_new_key(scope, entries, now)
+            self._full_scopes.discard(scope)
+            entries[key] = _Window(count=1, expires_at=now + rule.window_seconds)
             return Decision(allowed=True, retry_after=0)
 
         if window.count >= rule.limit:
-            return Decision(allowed=False, retry_after=max(1, math.ceil(window.expires_at - now)))
+            return Decision(allowed=False, retry_after=_seconds_until(window.expires_at, now))
 
         window.count += 1
         return Decision(allowed=True, retry_after=0)
 
-    async def reset(self, key: str) -> None:
-        self._entries.pop(key, None)
+    async def reset(self, scope: str, key: str) -> None:
+        entries = self._scopes.get(scope)
+        if entries is not None:
+            entries.pop(key, None)
 
-    def _maybe_sweep(self, now: float) -> None:
-        if now < self._next_sweep:
-            return
-        self._next_sweep = now + self._sweep_interval
-        self._sweep(now)
+    @staticmethod
+    def _drop_expired(entries: OrderedDict[str, _Window], now: float) -> None:
+        while entries:
+            _, oldest = next(iter(entries.items()))
+            if oldest.expires_at > now:
+                return
+            entries.popitem(last=False)
 
-    def _sweep(self, now: float) -> None:
-        expired = [key for key, window in self._entries.items() if window.expires_at <= now]
-        for key in expired:
-            del self._entries[key]
+    def _refuse_new_key(
+        self, scope: str, entries: OrderedDict[str, _Window], now: float
+    ) -> Decision:
+        if scope not in self._full_scopes:
+            self._full_scopes.add(scope)
+            logger.warning(
+                "Rate-limit scope %r is full (%d live keys); refusing new keys until windows"
+                " expire. This usually means a flood of distinct IPs or accounts.",
+                scope,
+                len(entries),
+            )
+        _, oldest = next(iter(entries.items()))
+        return Decision(allowed=False, retry_after=_seconds_until(oldest.expires_at, now))
 
-    def _make_room(self) -> None:
-        if len(self._entries) < self._max_keys:
-            return
-        self._sweep(self._now())
-        while len(self._entries) >= self._max_keys:
-            del self._entries[next(iter(self._entries))]
+
+def _seconds_until(deadline: float, now: float) -> int:
+    return max(1, math.ceil(deadline - now))

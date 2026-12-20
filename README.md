@@ -86,6 +86,7 @@ Login, register and refresh are rate-limited against password guessing and abuse
 | `POST /auth/refresh` | 30 / minute | client IP |
 
 - The per-account limit stops slow guessing spread over many IPs. A successful login resets it. Unknown emails are counted the same way, so a 429 does not reveal whether an account exists. Once an account is limited, even the correct password is refused until the window ends.
+- Memory is bounded. Account counters are keyed by a SHA-256 hash of the email, and usernames longer than 320 characters are rejected (401) before anything is stored. Each scope (login IP, login account, register IP, refresh IP) holds at most `RATE_LIMIT_MAX_KEYS_PER_SCOPE` (100k) live windows. A live window is never evicted, so a flood of new keys cannot reset anyone's counter. When a scope is full, new keys get 429 until windows expire, and a warning is logged.
 - The counters live **in process memory**: they reset on restart and are not shared between workers or replicas, so each process enforces the limits on its own. Running more than one process needs a shared store (e.g. Redis) behind the `RateLimitStore` interface in `app/core/rate_limit.py`.
 - The client IP comes from the connection. Behind a reverse proxy or load balancer, set `FORWARDED_ALLOW_IPS` to the proxy's address so uvicorn (started with `--proxy-headers`) uses `X-Forwarded-For`. Otherwise every request appears to come from the proxy and all clients share one per-IP limit. Do not set it to `*` unless the API is reachable only through the proxy.
 

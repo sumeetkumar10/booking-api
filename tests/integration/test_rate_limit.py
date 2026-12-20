@@ -10,8 +10,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db
 from app.core.config import Settings
+from app.core.rate_limit import InMemoryRateLimitStore
 from app.main import create_app
 from app.models.user import User
+from app.services.auth import LOGIN_ACCOUNT_SCOPE, login_account_key
 from tests.factories import DEFAULT_PASSWORD
 
 type ClientFactory = Callable[[str], AbstractAsyncContextManager[AsyncClient]]
@@ -185,3 +187,60 @@ async def test_rate_limiting_can_be_disabled(
         for _ in range(8):
             assert (await login(c, user.email, "wrong-password")).status_code == 401
         assert (await login(c, user.email, DEFAULT_PASSWORD)).status_code == 200
+
+
+# --- store bounds: key size and flooding ---------------------------------------
+
+
+def account_scope_size(app: FastAPI) -> int:
+    store: InMemoryRateLimitStore = app.state.rate_limiter
+    return store.size(LOGIN_ACCOUNT_SCOPE)
+
+
+async def test_overlong_username_is_rejected_without_storing_a_key(
+    limited_app: FastAPI, client_from: ClientFactory
+) -> None:
+    async with client_from("10.0.9.1") as c:
+        response = await login(c, "a" * 321, "x")
+        assert response.status_code == 401
+        assert response.json() == {"detail": "Invalid credentials", "code": "invalid_credentials"}
+        assert account_scope_size(limited_app) == 0
+
+        # The longest possible email is still counted as usual.
+        assert (await login(c, "a" * 320, "x")).status_code == 401
+        assert account_scope_size(limited_app) == 1
+
+
+async def test_account_keys_are_fixed_size_hashes(
+    limited_app: FastAPI, client_from: ClientFactory, user: User
+) -> None:
+    async with client_from("10.0.10.1") as c:
+        await login(c, user.email, "wrong-password")
+    store: InMemoryRateLimitStore = limited_app.state.rate_limiter
+    keys = list(store._scopes[LOGIN_ACCOUNT_SCOPE])
+    assert keys == [login_account_key(user.email)]
+    assert len(keys[0]) == 64
+    assert user.email not in keys[0]
+
+
+async def test_flood_of_emails_cannot_reset_an_account_counter(
+    settings: Settings, db_session: AsyncSession, user: User
+) -> None:
+    # One IP with a high per-IP limit, so only the per-account scope is being tested.
+    limits = {**LIMITS, "rate_limit_login_per_ip": 1000, "rate_limit_max_keys_per_scope": 3}
+    app = build_app(settings.model_copy(update=limits), db_session)
+    transport = ASGITransport(app=app, client=("10.0.11.1", 40000))
+    async with AsyncClient(transport=transport, base_url="http://test") as c:
+        for _ in range(2):
+            assert (await login(c, user.email, "wrong-password")).status_code == 401
+
+        # Flood the account scope with new emails: once it is full, new keys are refused
+        # instead of evicting the victim's window.
+        flood = [(await login(c, f"flood{i}@example.com", "x")).status_code for i in range(20)]
+        assert flood[:2] == [401, 401]
+        assert set(flood[2:]) == {429}
+        assert account_scope_size(app) == 3
+
+        # The victim's counter survived: one guess left, then locked.
+        assert (await login(c, user.email, "wrong-password")).status_code == 401
+        assert_rate_limited(await login(c, user.email, DEFAULT_PASSWORD))

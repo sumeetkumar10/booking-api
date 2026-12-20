@@ -39,7 +39,7 @@ class Settings(BaseSettings):
 
     # Brute-force protection for the auth endpoints. Counters live in process memory.
     rate_limit_enabled: bool = True
-    rate_limit_max_keys: int = Field(default=100_000, gt=0)
+    rate_limit_max_keys_per_scope: int = Field(default=100_000, gt=0)
     rate_limit_login_per_ip: int = Field(default=10, gt=0)
     rate_limit_login_per_ip_window_seconds: int = Field(default=60, gt=0)
     rate_limit_login_per_account: int = Field(default=5, gt=0)
