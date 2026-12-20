@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api import health
 from app.api.errors import register_exception_handlers
 from app.api.v1.router import api_router
+from app.core.body_limit import BodySizeLimitMiddleware
 from app.core.config import Environment, Settings, get_settings
 from app.core.logging import configure_logging
 from app.core.rate_limit import InMemoryRateLimitStore
@@ -53,6 +54,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         max_keys_per_scope=settings.rate_limit_max_keys_per_scope
     )
 
+    # Added before CORS so it runs inside it: browsers can still read the 413.
+    app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.max_request_body_bytes)
     if settings.cors_origins:
         app.add_middleware(
             CORSMiddleware,

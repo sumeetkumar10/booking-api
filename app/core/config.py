@@ -37,6 +37,9 @@ class Settings(BaseSettings):
 
     cors_origins: Annotated[list[str], NoDecode] = []
 
+    # Larger request bodies get 413 before they are read and parsed (default 1 MiB).
+    max_request_body_bytes: int = Field(default=1_048_576, gt=0)
+
     # Brute-force protection for the auth endpoints. Counters live in process memory.
     rate_limit_enabled: bool = True
     rate_limit_max_keys_per_scope: int = Field(default=100_000, gt=0)
