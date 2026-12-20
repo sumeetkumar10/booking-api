@@ -1,11 +1,24 @@
 from enum import StrEnum
 from functools import lru_cache
-from typing import Annotated
+from typing import Annotated, Self
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from app.core.rate_limit import RateLimit
+
+# The example value from .env.example. Long enough to pass the length check, so it is
+# refused by name in production: anyone who has read the repo can sign tokens with it.
+PLACEHOLDER_JWT_SECRET = "change-me-to-a-long-random-string-of-at-least-32-chars"  # noqa: S105
+
+
+class InsecureSettingsError(Exception):
+    """Settings that must not be used, e.g. a weak secret or production with dev defaults.
+
+    Deliberately not a ValueError: pydantic wraps ValueError in a ValidationError whose
+    message repeats the input, which here includes JWT_SECRET_KEY and DATABASE_URL. Other
+    exceptions pass through unchanged, so only this message reaches the startup logs.
+    """
 
 
 class Environment(StrEnum):
@@ -69,8 +82,37 @@ class Settings(BaseSettings):
     @classmethod
     def _secret_long_enough(cls, value: SecretStr) -> SecretStr:
         if len(value.get_secret_value()) < 32:
-            raise ValueError("JWT_SECRET_KEY must be at least 32 characters")
+            raise InsecureSettingsError("JWT_SECRET_KEY must be at least 32 characters")
         return value
+
+    @model_validator(mode="after")
+    def _check_production(self) -> Self:
+        """Refuse to start in production with settings that are only safe for development."""
+        if self.environment != Environment.PRODUCTION:
+            return self
+        problems: list[str] = []
+        if self.jwt_secret_key.get_secret_value() == PLACEHOLDER_JWT_SECRET:
+            problems.append(
+                "JWT_SECRET_KEY is still the placeholder from .env.example; generate a new one"
+                ' with: python -c "import secrets; print(secrets.token_urlsafe(48))"'
+            )
+        if not self.cors_origins:
+            problems.append(
+                "CORS_ORIGINS must be set to the comma-separated origins allowed to call the API"
+            )
+        elif "*" in self.cors_origins:
+            problems.append(
+                "CORS_ORIGINS must list explicit origins, not '*'"
+                " (CORS is configured with credentials allowed)"
+            )
+        if problems:
+            raise InsecureSettingsError("Invalid production settings: " + "; ".join(problems))
+        return self
+
+    @property
+    def docs_enabled(self) -> bool:
+        """Serve /docs, /redoc and /openapi.json everywhere except production."""
+        return self.environment != Environment.PRODUCTION
 
     @property
     def login_ip_rate_limit(self) -> RateLimit:

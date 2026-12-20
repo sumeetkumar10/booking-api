@@ -15,7 +15,7 @@ A REST API for booking shared resources (rooms, desks, equipment) by time slot. 
 cp .env.example .env          # then set JWT_SECRET_KEY to a long random string
 docker compose up --build -d  # db → migrate (one-shot) → api
 docker compose exec api python -m app.cli create-admin --email admin@example.com
-open http://localhost:8000/docs
+open http://localhost:8000/docs   # not served with ENVIRONMENT=production
 ```
 
 `docker-compose.override.yml` is applied automatically. It mounts `app/` into the container and runs uvicorn with `--reload`. To run without dev overrides, use `docker compose -f docker-compose.yml up`.
@@ -121,6 +121,12 @@ All paths except health are under `/api/v1`. List endpoints accept `limit` (≤1
 ## Configuration
 
 See [.env.example](.env.example). `JWT_SECRET_KEY` is required and must be at least 32 characters. Other settings: `DATABASE_URL`, `TEST_DATABASE_URL`, token lifetimes, booking limits, `CORS_ORIGINS` (comma-separated) and the `RATE_LIMIT_*` settings (`RATE_LIMIT_ENABLED=false` turns rate limiting off).
+
+`ENVIRONMENT` is `local` (default), `test` or `production`. With `ENVIRONMENT=production`:
+
+- The app refuses to start while `JWT_SECRET_KEY` is still the placeholder from `.env.example`, or while `CORS_ORIGINS` is empty or contains `*`. All problems are reported at once. Migrations and the CLI load the same settings, so a misconfigured deploy fails at the `migrate` step, before the API starts.
+- `/docs`, `/redoc` and `/openapi.json` are not served (404).
+- Configuration errors never echo the settings' values, so secrets and the database password stay out of the logs.
 
 ## Testing
 

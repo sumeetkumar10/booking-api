@@ -7,6 +7,8 @@ from app.main import warn_if_proxy_not_trusted
 
 
 def make_settings(environment: Environment, **overrides: object) -> Settings:
+    if environment == Environment.PRODUCTION:
+        overrides.setdefault("cors_origins", "https://app.example.com")  # required there
     return Settings(
         _env_file=None,  # type: ignore[call-arg]
         environment=environment,
