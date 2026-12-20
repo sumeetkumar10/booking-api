@@ -1,8 +1,16 @@
 import uuid
 
 from fastapi import APIRouter, status
+from pydantic import AwareDatetime
 
-from app.api.deps import AdminUser, CurrentUser, PaginationDep, ResourceServiceDep
+from app.api.deps import (
+    AdminUser,
+    BookingServiceDep,
+    CurrentUser,
+    PaginationDep,
+    ResourceServiceDep,
+)
+from app.schemas.booking import Availability
 from app.schemas.common import Page
 from app.schemas.resource import ResourceCreate, ResourceRead, ResourceUpdate
 
@@ -48,3 +56,15 @@ async def deactivate_resource(
     resource_id: uuid.UUID, _: AdminUser, resources: ResourceServiceDep
 ) -> None:
     await resources.deactivate(resource_id)
+
+
+@router.get("/{resource_id}/availability")
+async def resource_availability(
+    resource_id: uuid.UUID,
+    start: AwareDatetime,
+    end: AwareDatetime,
+    user: CurrentUser,
+    bookings: BookingServiceDep,
+) -> Availability:
+    """Confirmed (busy) intervals of the resource overlapping [start, end), max 31 days."""
+    return await bookings.availability(resource_id, start, end, viewer=user)

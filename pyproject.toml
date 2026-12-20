@@ -73,6 +73,7 @@ filterwarnings = ["error::DeprecationWarning:app.*"]
 
 [tool.coverage.run]
 source = ["app"]
+concurrency = ["greenlet", "thread"]  # SQLAlchemy asyncio runs on greenlets
 branch = true
 
 [tool.coverage.report]

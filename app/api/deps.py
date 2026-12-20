@@ -11,6 +11,7 @@ from app.core.security import decode_access_token
 from app.models.user import User
 from app.repositories.user import UserRepository
 from app.services.auth import AuthService
+from app.services.booking import BookingService
 from app.services.resource import ResourceService
 from app.services.user import UserService
 
@@ -89,3 +90,10 @@ def get_resource_service(db: DbSession) -> ResourceService:
 
 
 ResourceServiceDep = Annotated[ResourceService, Depends(get_resource_service)]
+
+
+def get_booking_service(db: DbSession, settings: AppSettings) -> BookingService:
+    return BookingService(db, settings)
+
+
+BookingServiceDep = Annotated[BookingService, Depends(get_booking_service)]

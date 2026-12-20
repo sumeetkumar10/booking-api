@@ -5,14 +5,9 @@ TEST_DATABASE_URL. Each test then runs inside an outer transaction that is rolle
 the end; the session joins it with SAVEPOINTs, so service-level commit() calls stay isolated.
 """
 
-import asyncio
-import os
 from collections.abc import AsyncIterator
-from pathlib import Path
 
 import pytest
-from alembic import command
-from alembic.config import Config
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import NullPool, text
@@ -22,27 +17,10 @@ from app.api.deps import get_db
 from app.core.config import Environment, Settings
 from app.main import create_app
 from app.models.user import User, UserRole
+from tests.alembic_utils import TEST_DATABASE_URL, run_alembic
 from tests.factories import auth_headers, make_user
 
-ROOT = Path(__file__).resolve().parent.parent
-TEST_DATABASE_URL = os.environ.get(
-    "TEST_DATABASE_URL", "postgresql+asyncpg://booking:booking@localhost:5432/booking_test"
-)
 TEST_JWT_SECRET = "test-only-secret-key-that-is-definitely-long-enough"
-
-
-def make_alembic_config(database_url: str = TEST_DATABASE_URL) -> Config:
-    cfg = Config(str(ROOT / "alembic.ini"))
-    cfg.set_main_option("script_location", str(ROOT / "alembic"))
-    cfg.set_main_option("sqlalchemy.url", database_url)
-    cfg.attributes["configure_logger"] = False
-    return cfg
-
-
-async def run_alembic(fn_name: str, *args: str) -> None:
-    """Run an Alembic command in a worker thread (env.py calls asyncio.run itself)."""
-    fn = getattr(command, fn_name)
-    await asyncio.to_thread(fn, make_alembic_config(), *args)
 
 
 async def reset_schema(engine: AsyncEngine) -> None:
