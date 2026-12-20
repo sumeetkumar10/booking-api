@@ -4,7 +4,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, status
 from fastapi.security import OAuth2PasswordRequestForm
 
-from app.api.deps import AuthServiceDep, UserServiceDep, rate_limit_per_ip
+from app.api.deps import AuthServiceDep, ClientKey, UserServiceDep, rate_limit_per_ip
 from app.schemas.auth import RefreshRequest, RegisterRequest, TokenPair
 from app.schemas.common import ErrorResponse
 from app.schemas.user import UserRead
@@ -33,10 +33,12 @@ async def register(body: RegisterRequest, users: UserServiceDep) -> UserRead:
     dependencies=[Depends(rate_limit_per_ip("login", attrgetter("login_ip_rate_limit")))],
 )
 async def login(
-    form: Annotated[OAuth2PasswordRequestForm, Depends()], auth: AuthServiceDep
+    form: Annotated[OAuth2PasswordRequestForm, Depends()],
+    auth: AuthServiceDep,
+    client: ClientKey,
 ) -> TokenPair:
     """OAuth2 password flow: `username` is the user's email."""
-    return await auth.login(form.username, form.password)
+    return await auth.login(form.username, form.password, client_key=client)
 
 
 @router.post(

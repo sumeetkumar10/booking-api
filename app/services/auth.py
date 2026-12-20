@@ -25,11 +25,17 @@ from app.schemas.auth import TokenPair
 # Longest email the users table can hold (users.email is VARCHAR(320)); no account has more.
 MAX_EMAIL_LENGTH = 320
 LOGIN_ACCOUNT_SCOPE = "login:account"
+LOGIN_ACCOUNT_IP_SCOPE = "login:account_ip"
 
 
 def login_account_key(email: str) -> str:
     """Fixed-size rate-limit key for a login email, matched case-insensitively."""
     return hashlib.sha256(email.strip().lower().encode()).hexdigest()
+
+
+def login_account_ip_key(account_key: str, client_key: str) -> str:
+    """Rate-limit key for login attempts on one account from one client network."""
+    return f"{account_key}:{client_key}"
 
 
 class AuthService:
@@ -48,13 +54,21 @@ class AuthService:
         self._now = clock
         self._rate_limiter = rate_limiter if settings.rate_limit_enabled else None
 
-    async def login(self, email: str, password: str) -> TokenPair:
+    async def login(self, email: str, password: str, *, client_key: str | None = None) -> TokenPair:
+        """Exchange credentials for tokens.
+
+        ``client_key`` identifies the caller's network for rate limiting (see
+        ``app.core.rate_limit.client_key``); None when the client address is unknown.
+        """
         if len(email) > MAX_EMAIL_LENGTH:
             # No account can match, so refuse before the limiter stores anything for it.
             raise AuthenticationError("Invalid credentials", code="invalid_credentials")
 
         account_key = login_account_key(email)
-        await self._count_login_attempt(account_key)
+        account_ip_key = (
+            login_account_ip_key(account_key, client_key) if client_key is not None else None
+        )
+        await self._count_login_attempt(account_key, account_ip_key)
 
         user = await self.users.get_by_email(email)
         # Always run one hash verification so response time doesn't reveal unknown emails.
@@ -63,8 +77,10 @@ class AuthService:
         if user is None or not password_ok:
             raise AuthenticationError("Invalid credentials", code="invalid_credentials")
 
-        if self._rate_limiter is not None:
-            await self._rate_limiter.reset(LOGIN_ACCOUNT_SCOPE, account_key)
+        if self._rate_limiter is not None and account_ip_key is not None:
+            # Only this client's counter: resetting the account-wide cap would let the
+            # owner's own logins refill the budget of someone guessing from elsewhere.
+            await self._rate_limiter.reset(LOGIN_ACCOUNT_IP_SCOPE, account_ip_key)
         if not user.is_active:
             raise PermissionDeniedError("Account is disabled", code="inactive_user")
 
@@ -72,24 +88,43 @@ class AuthService:
         await self.session.commit()
         return tokens
 
-    async def _count_login_attempt(self, account_key: str) -> None:
-        """Cap password guesses against one email, whatever IPs they come from.
+    async def _count_login_attempt(self, account_key: str, account_ip_key: str | None) -> None:
+        """Cap password guesses against one email.
+
+        Two limits apply. The strict one counts attempts per (account, client network), so
+        someone guessing from their own network cannot lock the owner out from theirs.
+        The looser account-wide cap bounds guessing spread over many networks; reaching it
+        takes many networks, since each one can add at most its strict limit.
 
         Every attempt is counted up front, atomically, before the costly hash check, so
         parallel requests cannot all slip in under the limit. A correct password resets
-        the count, so in effect only consecutive failures add up. Unknown emails are
-        counted the same way, so a 429 does not reveal whether an account exists.
+        the caller's (account, network) count, so in effect only consecutive failures add
+        up there. Unknown emails are counted the same way, so a 429 does not reveal whether
+        an account exists.
         """
         if self._rate_limiter is None:
             return
+        if account_ip_key is not None:
+            decision = await self._rate_limiter.hit(
+                LOGIN_ACCOUNT_IP_SCOPE, account_ip_key, self.settings.login_account_ip_rate_limit
+            )
+            if not decision.allowed:
+                # Stop here: refused attempts must not count against the account-wide cap,
+                # or one network could fill it on its own and lock the owner out.
+                raise self._too_many_attempts(decision.retry_after)
         decision = await self._rate_limiter.hit(
             LOGIN_ACCOUNT_SCOPE, account_key, self.settings.login_account_rate_limit
         )
         if not decision.allowed:
-            raise RateLimitedError(
-                "Too many login attempts for this account, try again later",
-                retry_after=decision.retry_after,
-            )
+            raise self._too_many_attempts(decision.retry_after)
+
+    @staticmethod
+    def _too_many_attempts(retry_after: int) -> RateLimitedError:
+        # The same response for both limits, so it does not tell which one was reached.
+        return RateLimitedError(
+            "Too many login attempts for this account, try again later",
+            retry_after=retry_after,
+        )
 
     async def refresh(self, raw_token: str) -> TokenPair:
         now = self._now()

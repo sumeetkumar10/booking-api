@@ -44,7 +44,11 @@ class Settings(BaseSettings):
     rate_limit_ipv6_prefix: int = Field(default=64, ge=32, le=128)
     rate_limit_login_per_ip: int = Field(default=10, gt=0)
     rate_limit_login_per_ip_window_seconds: int = Field(default=60, gt=0)
-    rate_limit_login_per_account: int = Field(default=5, gt=0)
+    # Failed logins per (account, client IP): the strict limit against guessing.
+    rate_limit_login_per_account_ip: int = Field(default=5, gt=0)
+    rate_limit_login_per_account_ip_window_seconds: int = Field(default=900, gt=0)
+    # Logins per account from all IPs together: the looser cap against distributed guessing.
+    rate_limit_login_per_account: int = Field(default=50, gt=0)
     rate_limit_login_per_account_window_seconds: int = Field(default=900, gt=0)
     rate_limit_register_per_ip: int = Field(default=5, gt=0)
     rate_limit_register_per_ip_window_seconds: int = Field(default=3600, gt=0)
@@ -68,6 +72,13 @@ class Settings(BaseSettings):
     @property
     def login_ip_rate_limit(self) -> RateLimit:
         return RateLimit(self.rate_limit_login_per_ip, self.rate_limit_login_per_ip_window_seconds)
+
+    @property
+    def login_account_ip_rate_limit(self) -> RateLimit:
+        return RateLimit(
+            self.rate_limit_login_per_account_ip,
+            self.rate_limit_login_per_account_ip_window_seconds,
+        )
 
     @property
     def login_account_rate_limit(self) -> RateLimit:
