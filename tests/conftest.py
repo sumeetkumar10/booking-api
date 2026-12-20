@@ -21,6 +21,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engin
 from app.api.deps import get_db
 from app.core.config import Environment, Settings
 from app.main import create_app
+from app.models.user import User, UserRole
+from tests.factories import auth_headers, make_user
 
 ROOT = Path(__file__).resolve().parent.parent
 TEST_DATABASE_URL = os.environ.get(
@@ -99,4 +101,36 @@ def app(settings: Settings, db_session: AsyncSession) -> FastAPI:
 @pytest.fixture
 async def client(app: FastAPI) -> AsyncIterator[AsyncClient]:
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+        yield ac
+
+
+@pytest.fixture
+async def user(db_session: AsyncSession) -> User:
+    return await make_user(db_session, email="alice@example.com", full_name="Alice")
+
+
+@pytest.fixture
+async def admin(db_session: AsyncSession) -> User:
+    return await make_user(
+        db_session, email="admin@example.com", full_name="Admin", role=UserRole.ADMIN
+    )
+
+
+@pytest.fixture
+async def user_client(app: FastAPI, user: User, settings: Settings) -> AsyncIterator[AsyncClient]:
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        headers=auth_headers(user, settings),
+    ) as ac:
+        yield ac
+
+
+@pytest.fixture
+async def admin_client(app: FastAPI, admin: User, settings: Settings) -> AsyncIterator[AsyncClient]:
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        headers=auth_headers(admin, settings),
+    ) as ac:
         yield ac

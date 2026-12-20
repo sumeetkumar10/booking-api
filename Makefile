@@ -39,5 +39,5 @@ format: ## Auto-fix lint issues and format
 typecheck: ## Run mypy
 	$(UV) mypy app
 
-create-admin: ## Create an admin: make create-admin email=a@b.c password=... name="..."
-	$(UV) python -m app.cli create-admin --email "$(email)" --password "$(password)" --full-name "$(name)"
+create-admin: ## Create an admin (prompts for password): make create-admin email=a@b.c name="..."
+	$(UV) python -m app.cli create-admin --email "$(email)" --full-name "$(or $(name),Administrator)"
