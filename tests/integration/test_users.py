@@ -150,3 +150,8 @@ async def test_cli_create_admin_then_promote(
     finally:
         async with engine.begin() as conn:
             await conn.execute(delete(User).where(User.email == email))
+
+
+def test_cli_rejects_short_password(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["create-admin", "--email", "x@example.com", "--password", "short"]) == 1
+    assert "at least 8" in capsys.readouterr().err

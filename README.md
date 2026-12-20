@@ -1,2 +1,118 @@
 # booking-api
-"Production-style REST API for bookings – FastAPI, PostgreSQL, JWT, Docker
+
+A REST API for booking shared resources (rooms, desks, equipment) by time slot. Built with FastAPI, PostgreSQL, JWT and Docker.
+
+- **FastAPI** with async **SQLAlchemy 2** + asyncpg on **PostgreSQL 17**
+- **Alembic** migrations; the schema is never created from the models at runtime
+- **JWT** access tokens plus rotating, revocable refresh tokens; `user` / `admin` roles
+- **Postgres prevents double-booking** with an `EXCLUDE` constraint, so it holds under concurrent requests too
+- Layered code: `routers → services → repositories`
+- Docker Compose, pytest (real Postgres, 95%+ coverage), GitHub Actions CI
+
+## Quickstart (Docker)
+
+```bash
+cp .env.example .env          # then set JWT_SECRET_KEY to a long random string
+docker compose up --build -d  # db → migrate (one-shot) → api
+docker compose exec api python -m app.cli create-admin --email admin@example.com
+open http://localhost:8000/docs
+```
+
+`docker-compose.override.yml` is applied automatically. It mounts `app/` into the container and runs uvicorn with `--reload`. To run without dev overrides, use `docker compose -f docker-compose.yml up`.
+
+## Local development
+
+Requires [uv](https://docs.astral.sh/uv/). uv installs Python 3.13 itself if it's missing.
+
+```bash
+make install                  # uv sync + pre-commit hooks
+docker compose up -d db       # Postgres (also creates the booking_test database)
+make migrate                  # alembic upgrade head
+uv run uvicorn --factory app.main:create_app --reload
+```
+
+| Command | What it does |
+|---|---|
+| `make test` | pytest + coverage (fails under 85%) against `TEST_DATABASE_URL` |
+| `make lint` / `make format` | ruff check + format |
+| `make typecheck` | mypy (strict) |
+| `make revision m="add x"` | autogenerate a migration (always review it) |
+| `make create-admin email=…` | create, or promote to, an admin (prompts for the password) |
+
+## Architecture
+
+```
+HTTP ─► app/api/v1/*  ─►  app/services/*  ─►  app/repositories/*  ─►  app/models/*  ─► Postgres
+        validation,        business rules,      queries only;
+        response shape     authorization,       flush, never commit
+                           transactions
+```
+
+- Services raise **domain exceptions** (`app/core/exceptions.py`). They never raise `HTTPException`. `app/api/errors.py` maps the exceptions to HTTP status codes, and every error body has the same shape: `{"detail": "...", "code": "booking_conflict"}`.
+- `create_app()` builds the app from `Settings`, the engine and the session factory. Nothing happens at import time, so tests can build an app with their own settings.
+- Each request gets one `AsyncSession` (`get_db`). Services that share a request share that session.
+
+```
+app/
+├── api/            deps.py (auth guards, DI), errors.py, health.py, v1/ routers
+├── core/           config, security (JWT, argon2), exceptions, clock, logging
+├── db/             declarative base (naming convention, mixins), engine/session
+├── models/         User, RefreshToken, Resource, Booking
+├── schemas/        Pydantic request/response models
+├── repositories/   data access
+├── services/       business logic
+└── cli.py          management commands
+alembic/versions/   0001 users+tokens · 0002 resources · 0003 bookings
+tests/              unit/ and integration/ (real Postgres)
+```
+
+## Auth
+
+1. `POST /api/v1/auth/register`: always creates a `user`. Admins come from the CLI, or from another admin promoting a user.
+2. `POST /api/v1/auth/login` (form fields `username` = email, `password`): returns `{access_token, refresh_token, expires_in}`. The Swagger **Authorize** button uses this endpoint.
+3. Send `Authorization: Bearer <access_token>`. Access tokens are HS256 JWTs and last 15 minutes. Each request reloads the user from the DB, so deactivating or demoting a user takes effect immediately.
+4. `POST /api/v1/auth/refresh` with `{refresh_token}`: the refresh token is opaque and stored only as a SHA-256 hash. It is **rotated** on every use. If a rotated-out token is presented again, the whole login chain is revoked.
+5. `POST /api/v1/auth/logout` revokes the refresh token. Changing your password or being deactivated revokes all of your refresh tokens.
+
+## API
+
+| Endpoint | Access |
+|---|---|
+| `POST /auth/register`, `/auth/login`, `/auth/refresh`, `/auth/logout` | public |
+| `GET/PATCH /users/me` | user |
+| `GET /users`, `GET/PATCH /users/{id}` | admin |
+| `GET /resources`, `GET /resources/{id}`, `GET /resources/{id}/availability?start&end` | user (active resources) |
+| `POST /resources`, `PATCH/DELETE /resources/{id}` (DELETE deactivates) | admin |
+| `POST /bookings`, `GET /bookings`, `GET /bookings/{id}`, `POST /bookings/{id}/cancel` | owner, or admin |
+| `GET /health`, `GET /health/ready` | public |
+
+All paths except health are under `/api/v1`. List endpoints accept `limit` (≤100) and `offset`, and return `{items, total, limit, offset}`. An admin can filter `GET /bookings` by `user_id`, `resource_id`, `status`, `from` and `to`. Users only ever see their own bookings, and other users' bookings return 404.
+
+### Booking rules
+
+- Times must be timezone-aware and are stored in UTC. A slot is half-open, `[start_at, end_at)`, so back-to-back bookings are allowed.
+- A booking must start in the future, at most `BOOKING_MAX_DAYS_AHEAD` (90) days ahead, and last between `BOOKING_MIN_MINUTES` (15) and `BOOKING_MAX_MINUTES` (480) minutes.
+- The resource must exist and be active.
+- Overlapping a confirmed booking returns **409** `booking_conflict`. The service checks first so it can give a clear error. The guarantee itself is the Postgres constraint
+  `EXCLUDE USING gist (resource_id WITH =, tstzrange(start_at, end_at, '[)') WITH &&) WHERE (status = 'confirmed')`.
+- Cancelling sets `status=cancelled`, which frees the slot. Users can't cancel a booking that has already started; admins can.
+
+## Configuration
+
+See [.env.example](.env.example). `JWT_SECRET_KEY` is required and must be at least 32 characters. Other settings: `DATABASE_URL`, `TEST_DATABASE_URL`, token lifetimes, booking limits and `CORS_ORIGINS` (comma-separated).
+
+## Testing
+
+The tests run against a real Postgres (`booking_test`), because the overlap guarantee is a Postgres feature. At the start of a session the schema is rebuilt by running the real migrations. Each test then runs inside a transaction that is rolled back afterwards; services' `commit()` calls become savepoints.
+
+- `tests/integration/test_booking_concurrency.py` fires parallel bookings for the same slot on separate connections and asserts that exactly one succeeds. One variant disables the service pre-check, so only the DB constraint is being tested.
+- `tests/integration/test_migrations.py` runs downgrade → upgrade and `alembic check`, which fails if the models and migrations have drifted.
+
+## CI
+
+`.github/workflows/ci.yml` runs on pushes to `main` and on pull requests:
+**lint** (ruff, mypy) · **test** (Postgres service container, coverage gate) · **docker** (image build).
+
+## License
+
+MIT
