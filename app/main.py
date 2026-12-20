@@ -46,7 +46,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         yield
         await engine.dispose()
 
-    app = FastAPI(title=settings.project_name, version="0.1.0", lifespan=lifespan)
+    # Production hides the interactive docs and the schema they are built from.
+    docs = settings.docs_enabled
+    app = FastAPI(
+        title=settings.project_name,
+        version="0.1.0",
+        lifespan=lifespan,
+        docs_url="/docs" if docs else None,
+        redoc_url="/redoc" if docs else None,
+        openapi_url="/openapi.json" if docs else None,
+    )
     app.state.settings = settings
     app.state.engine = engine
     app.state.sessionmaker = create_sessionmaker(engine)
