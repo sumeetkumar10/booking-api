@@ -74,6 +74,21 @@ tests/              unit/ and integration/ (real Postgres)
 4. `POST /api/v1/auth/refresh` with `{refresh_token}`: the refresh token is opaque and stored only as a SHA-256 hash. It is **rotated** on every use. If a rotated-out token is presented again, the whole login chain is revoked.
 5. `POST /api/v1/auth/logout` revokes the refresh token. Changing your password or being deactivated revokes all of your refresh tokens.
 
+### Rate limiting
+
+Login, register and refresh are rate-limited against password guessing and abuse. Over a limit, the API returns **429** `rate_limited` with a `Retry-After` header (in seconds).
+
+| Endpoint | Default limit | Counted per |
+|---|---|---|
+| `POST /auth/login` | 10 / minute | client IP |
+| `POST /auth/login` | 5 failed attempts / 15 minutes | account (email, case-insensitive) |
+| `POST /auth/register` | 5 / hour | client IP |
+| `POST /auth/refresh` | 30 / minute | client IP |
+
+- The per-account limit stops slow guessing spread over many IPs. A successful login resets it. Unknown emails are counted the same way, so a 429 does not reveal whether an account exists. Once an account is limited, even the correct password is refused until the window ends.
+- The counters live **in process memory**: they reset on restart and are not shared between workers or replicas, so each process enforces the limits on its own. Running more than one process needs a shared store (e.g. Redis) behind the `RateLimitStore` interface in `app/core/rate_limit.py`.
+- The client IP comes from the connection. Behind a reverse proxy or load balancer, set `FORWARDED_ALLOW_IPS` to the proxy's address so uvicorn (started with `--proxy-headers`) uses `X-Forwarded-For`. Otherwise every request appears to come from the proxy and all clients share one per-IP limit. Do not set it to `*` unless the API is reachable only through the proxy.
+
 ## API
 
 | Endpoint | Access |
@@ -99,7 +114,7 @@ All paths except health are under `/api/v1`. List endpoints accept `limit` (≤1
 
 ## Configuration
 
-See [.env.example](.env.example). `JWT_SECRET_KEY` is required and must be at least 32 characters. Other settings: `DATABASE_URL`, `TEST_DATABASE_URL`, token lifetimes, booking limits and `CORS_ORIGINS` (comma-separated).
+See [.env.example](.env.example). `JWT_SECRET_KEY` is required and must be at least 32 characters. Other settings: `DATABASE_URL`, `TEST_DATABASE_URL`, token lifetimes, booking limits, `CORS_ORIGINS` (comma-separated) and the `RATE_LIMIT_*` settings (`RATE_LIMIT_ENABLED=false` turns rate limiting off).
 
 ## Testing
 

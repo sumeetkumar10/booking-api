@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Annotated
 
 from fastapi import Depends, Query, Request
@@ -6,7 +6,8 @@ from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
-from app.core.exceptions import AuthenticationError, PermissionDeniedError
+from app.core.exceptions import AuthenticationError, PermissionDeniedError, RateLimitedError
+from app.core.rate_limit import RateLimit, RateLimitStore
 from app.core.security import decode_access_token
 from app.models.user import User
 from app.repositories.user import UserRepository
@@ -29,8 +30,40 @@ async def get_db(request: Request) -> AsyncIterator[AsyncSession]:
         yield session
 
 
+def get_rate_limiter(request: Request) -> RateLimitStore:
+    limiter: RateLimitStore = request.app.state.rate_limiter
+    return limiter
+
+
 AppSettings = Annotated[Settings, Depends(get_settings)]
 DbSession = Annotated[AsyncSession, Depends(get_db)]
+RateLimiter = Annotated[RateLimitStore, Depends(get_rate_limiter)]
+
+
+def client_ip(request: Request) -> str:
+    """The peer address, as uvicorn's proxy-headers handling resolved it.
+
+    X-Forwarded-For is deliberately not read here: any client can send it. Uvicorn only
+    applies it for proxies listed in FORWARDED_ALLOW_IPS.
+    """
+    return request.client.host if request.client else "unknown"
+
+
+def rate_limit_per_ip(
+    scope: str, rule: Callable[[Settings], RateLimit]
+) -> Callable[..., Awaitable[None]]:
+    """A route dependency that allows ``rule(settings)`` requests per client IP."""
+
+    async def dependency(request: Request, settings: AppSettings, limiter: RateLimiter) -> None:
+        if not settings.rate_limit_enabled:
+            return
+        decision = await limiter.hit(f"{scope}:ip:{client_ip(request)}", rule(settings))
+        if not decision.allowed:
+            raise RateLimitedError(
+                "Too many requests, try again later", retry_after=decision.retry_after
+            )
+
+    return dependency
 
 
 async def get_current_user(
@@ -73,8 +106,8 @@ class Pagination:
 PaginationDep = Annotated[Pagination, Depends()]
 
 
-def get_auth_service(db: DbSession, settings: AppSettings) -> AuthService:
-    return AuthService(db, settings)
+def get_auth_service(db: DbSession, settings: AppSettings, limiter: RateLimiter) -> AuthService:
+    return AuthService(db, settings, rate_limiter=limiter)
 
 
 def get_user_service(db: DbSession) -> UserService:

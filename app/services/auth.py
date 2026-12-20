@@ -6,7 +6,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import Clock, utcnow
 from app.core.config import Settings
-from app.core.exceptions import AuthenticationError, PermissionDeniedError
+from app.core.exceptions import AuthenticationError, PermissionDeniedError, RateLimitedError
+from app.core.rate_limit import RateLimitStore
 from app.core.security import (
     create_access_token,
     dummy_password_hash,
@@ -22,26 +23,57 @@ from app.schemas.auth import TokenPair
 
 
 class AuthService:
-    def __init__(self, session: AsyncSession, settings: Settings, *, clock: Clock = utcnow) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        settings: Settings,
+        *,
+        clock: Clock = utcnow,
+        rate_limiter: RateLimitStore | None = None,
+    ) -> None:
         self.session = session
         self.settings = settings
         self.users = UserRepository(session)
         self.refresh_tokens = RefreshTokenRepository(session)
         self._now = clock
+        self._rate_limiter = rate_limiter if settings.rate_limit_enabled else None
 
     async def login(self, email: str, password: str) -> TokenPair:
+        account_key = f"login:account:{email.strip().lower()}"
+        await self._count_login_attempt(account_key)
+
         user = await self.users.get_by_email(email)
         # Always run one hash verification so response time doesn't reveal unknown emails.
         hashed = user.hashed_password if user else dummy_password_hash()
         password_ok = await asyncio.to_thread(verify_password, password, hashed)
         if user is None or not password_ok:
             raise AuthenticationError("Invalid credentials", code="invalid_credentials")
+
+        if self._rate_limiter is not None:
+            await self._rate_limiter.reset(account_key)
         if not user.is_active:
             raise PermissionDeniedError("Account is disabled", code="inactive_user")
 
         tokens = await self._issue_tokens(user, family_id=uuid.uuid4())
         await self.session.commit()
         return tokens
+
+    async def _count_login_attempt(self, account_key: str) -> None:
+        """Cap password guesses against one email, whatever IPs they come from.
+
+        Every attempt is counted up front, atomically, before the costly hash check, so
+        parallel requests cannot all slip in under the limit. A correct password resets
+        the count, so in effect only consecutive failures add up. Unknown emails are
+        counted the same way, so a 429 does not reveal whether an account exists.
+        """
+        if self._rate_limiter is None:
+            return
+        decision = await self._rate_limiter.hit(account_key, self.settings.login_account_rate_limit)
+        if not decision.allowed:
+            raise RateLimitedError(
+                "Too many login attempts for this account, try again later",
+                retry_after=decision.retry_after,
+            )
 
     async def refresh(self, raw_token: str) -> TokenPair:
         now = self._now()

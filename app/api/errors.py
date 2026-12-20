@@ -8,6 +8,7 @@ from app.core.exceptions import (
     DomainError,
     NotFoundError,
     PermissionDeniedError,
+    RateLimitedError,
 )
 
 _STATUS_BY_ERROR: dict[type[DomainError], int] = {
@@ -16,6 +17,7 @@ _STATUS_BY_ERROR: dict[type[DomainError], int] = {
     PermissionDeniedError: status.HTTP_403_FORBIDDEN,
     AuthenticationError: status.HTTP_401_UNAUTHORIZED,
     BusinessRuleError: status.HTTP_422_UNPROCESSABLE_CONTENT,
+    RateLimitedError: status.HTTP_429_TOO_MANY_REQUESTS,
 }
 
 
@@ -29,9 +31,13 @@ def _status_for(exc: DomainError) -> int:
 async def domain_error_handler(_: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, DomainError)  # noqa: S101  # registered for DomainError only
     code = _status_for(exc)
-    headers = {"WWW-Authenticate": "Bearer"} if code == status.HTTP_401_UNAUTHORIZED else None
+    headers: dict[str, str] = {}
+    if code == status.HTTP_401_UNAUTHORIZED:
+        headers["WWW-Authenticate"] = "Bearer"
+    if isinstance(exc, RateLimitedError):
+        headers["Retry-After"] = str(exc.retry_after)
     return JSONResponse(
-        status_code=code, content={"detail": exc.detail, "code": exc.code}, headers=headers
+        status_code=code, content={"detail": exc.detail, "code": exc.code}, headers=headers or None
     )
 
 

@@ -1,0 +1,187 @@
+"""Rate limiting of the auth endpoints, with small limits so the tests stay quick."""
+
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+
+import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient, Response
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import get_db
+from app.core.config import Settings
+from app.main import create_app
+from app.models.user import User
+from tests.factories import DEFAULT_PASSWORD
+
+type ClientFactory = Callable[[str], AbstractAsyncContextManager[AsyncClient]]
+
+LIMITS = {
+    "rate_limit_login_per_ip": 5,
+    "rate_limit_login_per_account": 3,
+    "rate_limit_register_per_ip": 2,
+    "rate_limit_refresh_per_ip": 2,
+}
+
+
+def build_app(settings: Settings, db_session: AsyncSession) -> FastAPI:
+    application = create_app(settings)
+
+    async def _override_get_db() -> AsyncIterator[AsyncSession]:
+        yield db_session
+
+    application.dependency_overrides[get_db] = _override_get_db
+    return application
+
+
+@pytest.fixture
+def limited_app(settings: Settings, db_session: AsyncSession) -> FastAPI:
+    return build_app(settings.model_copy(update=LIMITS), db_session)
+
+
+@pytest.fixture
+def client_from(limited_app: FastAPI) -> ClientFactory:
+    """Clients that share one app (and its counters) but connect from different IPs."""
+
+    @asynccontextmanager
+    async def factory(ip: str) -> AsyncIterator[AsyncClient]:
+        transport = ASGITransport(app=limited_app, client=(ip, 40000))
+        async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            yield ac
+
+    return factory
+
+
+async def login(client: AsyncClient, email: str, password: str) -> Response:
+    return await client.post("/api/v1/auth/login", data={"username": email, "password": password})
+
+
+def assert_rate_limited(response: Response) -> None:
+    assert response.status_code == 429, response.text
+    assert response.json()["code"] == "rate_limited"
+    assert 1 <= int(response.headers["retry-after"]) <= 3600
+
+
+# --- login: per IP ------------------------------------------------------------
+
+
+async def test_login_is_limited_per_ip(client_from: ClientFactory) -> None:
+    async with client_from("10.0.0.1") as attacker, client_from("10.0.0.2") as other:
+        for i in range(5):
+            # Different emails, so only the per-IP limit can trip.
+            assert (await login(attacker, f"u{i}@example.com", "x")).status_code == 401
+        assert_rate_limited(await login(attacker, "u9@example.com", "x"))
+
+        assert (await login(other, "u9@example.com", "x")).status_code == 401
+
+
+# --- login: per account -------------------------------------------------------
+
+
+async def test_failed_logins_lock_the_account_across_ips(
+    client_from: ClientFactory, user: User
+) -> None:
+    for i in range(3):
+        async with client_from(f"10.0.1.{i}") as c:
+            assert (await login(c, user.email, "wrong-password")).status_code == 401
+
+    async with client_from("10.0.1.99") as fresh_ip:
+        # Even the correct password is refused until the window passes.
+        blocked = await login(fresh_ip, user.email, DEFAULT_PASSWORD)
+    assert_rate_limited(blocked)
+    assert int(blocked.headers["retry-after"]) > 60
+
+
+async def test_account_lock_applies_to_case_variants_of_the_email(
+    client_from: ClientFactory, user: User
+) -> None:
+    async with client_from("10.0.2.1") as c:
+        for variant in ("ALICE@example.com", "Alice@Example.com", " alice@example.com"):
+            assert (await login(c, variant, "wrong-password")).status_code == 401
+        assert_rate_limited(await login(c, user.email, DEFAULT_PASSWORD))
+
+
+async def test_account_lock_does_not_affect_other_accounts(
+    client_from: ClientFactory, user: User
+) -> None:
+    async with client_from("10.0.3.1") as c:
+        for _ in range(3):
+            await login(c, "victim@example.com", "wrong-password")
+        assert_rate_limited(await login(c, "victim@example.com", "wrong-password"))
+        assert (await login(c, user.email, DEFAULT_PASSWORD)).status_code == 200
+
+
+async def test_successful_login_resets_the_failure_count(
+    client_from: ClientFactory, user: User
+) -> None:
+    async with client_from("10.0.4.1") as c:
+        for _ in range(2):
+            await login(c, user.email, "wrong-password")
+        assert (await login(c, user.email, DEFAULT_PASSWORD)).status_code == 200
+    async with client_from("10.0.4.2") as c:
+        for _ in range(3):
+            assert (await login(c, user.email, "wrong-password")).status_code == 401
+
+
+async def test_account_lock_looks_the_same_for_unknown_emails(
+    client_from: ClientFactory, user: User
+) -> None:
+    async with client_from("10.0.5.1") as a, client_from("10.0.5.2") as b:
+        for _ in range(3):
+            await login(a, user.email, "wrong-password")
+            await login(b, "ghost@example.com", "wrong-password")
+        known = await login(a, user.email, "wrong-password")
+        unknown = await login(b, "ghost@example.com", "wrong-password")
+
+    assert known.status_code == unknown.status_code == 429
+    assert known.json() == unknown.json()
+
+
+# --- register / refresh -------------------------------------------------------
+
+
+async def test_register_is_limited_per_ip(client_from: ClientFactory) -> None:
+    async with client_from("10.0.6.1") as c:
+        for i in range(2):
+            response = await c.post(
+                "/api/v1/auth/register",
+                json={
+                    "email": f"new{i}@example.com",
+                    "password": "long-enough-pw",
+                    "full_name": "N",
+                },
+            )
+            assert response.status_code == 201
+        blocked = await c.post(
+            "/api/v1/auth/register",
+            json={"email": "new9@example.com", "password": "long-enough-pw", "full_name": "N"},
+        )
+    assert_rate_limited(blocked)
+
+
+async def test_refresh_is_limited_per_ip(client_from: ClientFactory) -> None:
+    async with client_from("10.0.7.1") as c:
+        for _ in range(2):
+            response = await c.post("/api/v1/auth/refresh", json={"refresh_token": "guess"})
+            assert response.status_code == 401
+        assert_rate_limited(await c.post("/api/v1/auth/refresh", json={"refresh_token": "guess"}))
+
+
+async def test_logout_is_not_limited(client_from: ClientFactory) -> None:
+    async with client_from("10.0.8.1") as c:
+        for _ in range(10):
+            response = await c.post("/api/v1/auth/logout", json={"refresh_token": "x"})
+            assert response.status_code == 204
+
+
+# --- switch -------------------------------------------------------------------
+
+
+async def test_rate_limiting_can_be_disabled(
+    settings: Settings, db_session: AsyncSession, user: User
+) -> None:
+    app = build_app(settings.model_copy(update={**LIMITS, "rate_limit_enabled": False}), db_session)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        for _ in range(8):
+            assert (await login(c, user.email, "wrong-password")).status_code == 401
+        assert (await login(c, user.email, DEFAULT_PASSWORD)).status_code == 200
