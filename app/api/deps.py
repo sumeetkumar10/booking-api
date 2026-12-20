@@ -11,6 +11,7 @@ from app.core.security import decode_access_token
 from app.models.user import User
 from app.repositories.user import UserRepository
 from app.services.auth import AuthService
+from app.services.resource import ResourceService
 from app.services.user import UserService
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login", auto_error=False)
@@ -81,3 +82,10 @@ def get_user_service(db: DbSession) -> UserService:
 
 AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
 UserServiceDep = Annotated[UserService, Depends(get_user_service)]
+
+
+def get_resource_service(db: DbSession) -> ResourceService:
+    return ResourceService(db)
+
+
+ResourceServiceDep = Annotated[ResourceService, Depends(get_resource_service)]

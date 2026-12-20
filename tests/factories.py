@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.security import create_access_token, hash_password
+from app.models.resource import Resource
 from app.models.user import User, UserRole
 
 DEFAULT_PASSWORD = "correct-horse-battery"
@@ -40,3 +41,12 @@ async def make_user(
 def auth_headers(user: User, settings: Settings) -> dict[str, str]:
     token = create_access_token(user_id=user.id, role=user.role.value, settings=settings)
     return {"Authorization": f"Bearer {token}"}
+
+
+async def make_resource(
+    session: AsyncSession, *, name: str | None = None, is_active: bool = True
+) -> Resource:
+    resource = Resource(name=name or f"Room {next(_seq)}", description=None, is_active=is_active)
+    session.add(resource)
+    await session.flush()
+    return resource
