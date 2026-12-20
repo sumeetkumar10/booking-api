@@ -1,3 +1,4 @@
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Annotated
 
@@ -7,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
 from app.core.exceptions import AuthenticationError, PermissionDeniedError, RateLimitedError
-from app.core.rate_limit import RateLimit, RateLimitStore
+from app.core.rate_limit import RateLimit, RateLimitStore, client_key
 from app.core.security import decode_access_token
 from app.models.user import User
 from app.repositories.user import UserRepository
@@ -15,6 +16,8 @@ from app.services.auth import AuthService
 from app.services.booking import BookingService
 from app.services.resource import ResourceService
 from app.services.user import UserService
+
+logger = logging.getLogger(__name__)
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login", auto_error=False)
 
@@ -40,13 +43,27 @@ DbSession = Annotated[AsyncSession, Depends(get_db)]
 RateLimiter = Annotated[RateLimitStore, Depends(get_rate_limiter)]
 
 
-def client_ip(request: Request) -> str:
-    """The peer address, as uvicorn's proxy-headers handling resolved it.
+def get_client_key(request: Request, settings: AppSettings) -> str | None:
+    """The rate-limit key for the client: its IP, with IPv6 grouped by network prefix.
 
+    The address is the peer as uvicorn's proxy-headers handling resolved it.
     X-Forwarded-For is deliberately not read here: any client can send it. Uvicorn only
     applies it for proxies listed in FORWARDED_ALLOW_IPS.
+
+    None when the server gave no client address. Per-IP limits are then skipped rather than
+    putting every such request into one shared bucket; a warning is logged once per app.
     """
-    return request.client.host if request.client else "unknown"
+    host = request.client.host if request.client else None
+    if host is None and not getattr(request.app.state, "missing_client_warned", False):
+        request.app.state.missing_client_warned = True
+        logger.warning(
+            "Request without a client address: per-IP rate limits are skipped for such"
+            " requests. Check the ASGI server and proxy setup."
+        )
+    return client_key(host, ipv6_prefix=settings.rate_limit_ipv6_prefix)
+
+
+ClientKey = Annotated[str | None, Depends(get_client_key)]
 
 
 def rate_limit_per_ip(
@@ -54,10 +71,10 @@ def rate_limit_per_ip(
 ) -> Callable[..., Awaitable[None]]:
     """A route dependency that allows ``rule(settings)`` requests per client IP."""
 
-    async def dependency(request: Request, settings: AppSettings, limiter: RateLimiter) -> None:
-        if not settings.rate_limit_enabled:
+    async def dependency(settings: AppSettings, limiter: RateLimiter, client: ClientKey) -> None:
+        if not settings.rate_limit_enabled or client is None:
             return
-        decision = await limiter.hit(f"{scope}:ip", client_ip(request), rule(settings))
+        decision = await limiter.hit(f"{scope}:ip", client, rule(settings))
         if not decision.allowed:
             raise RateLimitedError(
                 "Too many requests, try again later", retry_after=decision.retry_after

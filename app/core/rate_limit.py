@@ -5,6 +5,8 @@ once the API runs as more than one process. The in-memory store keeps its counte
 process: they reset on restart and are not shared between workers or replicas.
 """
 
+import hashlib
+import ipaddress
 import logging
 import math
 import time
@@ -136,3 +138,32 @@ class InMemoryRateLimitStore:
 
 def _seconds_until(deadline: float, now: float) -> int:
     return max(1, math.ceil(deadline - now))
+
+
+# Longest client key kept as is; longer non-IP hosts are hashed to a fixed size.
+_MAX_RAW_CLIENT_KEY = 64
+
+
+def client_key(host: str | None, *, ipv6_prefix: int) -> str | None:
+    """The per-client rate-limit key for a peer address, or None when there is none.
+
+    One IPv6 subscriber usually controls a whole /64 (or more), so IPv6 addresses are
+    grouped by ``ipv6_prefix``: rotating the address within it does not give a fresh
+    counter. IPv4-mapped IPv6 addresses count as their IPv4 address. A host that is not an
+    IP address (e.g. a test client name) is used as is, hashed when it is long.
+    """
+    if host is None:
+        return None
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        if len(host) <= _MAX_RAW_CLIENT_KEY:
+            return host
+        return hashlib.sha256(host.encode()).hexdigest()
+    if isinstance(address, ipaddress.IPv4Address):
+        return str(address)
+    if address.ipv4_mapped is not None:
+        return str(address.ipv4_mapped)
+    host_bits = 128 - ipv6_prefix
+    # Mask the integer value: this also drops a zone id (fe80::1%eth0).
+    return str(ipaddress.IPv6Network((int(address) >> host_bits << host_bits, ipv6_prefix)))

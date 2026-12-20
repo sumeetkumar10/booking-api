@@ -1,5 +1,6 @@
 """Rate limiting of the auth endpoints, with small limits so the tests stay quick."""
 
+import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
@@ -75,6 +76,46 @@ async def test_login_is_limited_per_ip(client_from: ClientFactory) -> None:
         assert_rate_limited(await login(attacker, "u9@example.com", "x"))
 
         assert (await login(other, "u9@example.com", "x")).status_code == 401
+
+
+async def test_ipv6_clients_share_a_bucket_per_64(client_from: ClientFactory) -> None:
+    # Rotating the address inside one /64 does not give a fresh per-IP counter.
+    for i in range(5):
+        async with client_from(f"2001:db8:0:1::{i + 1:x}") as c:
+            assert (await login(c, f"v6-{i}@example.com", "x")).status_code == 401
+    async with client_from("2001:db8:0:1:ffff:ffff:ffff:ffff") as c:
+        assert_rate_limited(await login(c, "v6-9@example.com", "x"))
+
+    async with client_from("2001:db8:0:2::1") as other_network:
+        assert (await login(other_network, "v6-9@example.com", "x")).status_code == 401
+
+
+async def test_ipv4_mapped_ipv6_counts_as_the_ipv4_address(client_from: ClientFactory) -> None:
+    async with client_from("10.0.0.50") as v4, client_from("::ffff:10.0.0.50") as mapped:
+        for i in range(3):
+            assert (await login(v4, f"m{i}@example.com", "x")).status_code == 401
+        for i in range(2):
+            assert (await login(mapped, f"n{i}@example.com", "x")).status_code == 401
+        # 5 hits in total from the one address: both forms are now limited.
+        assert_rate_limited(await login(v4, "m9@example.com", "x"))
+        assert_rate_limited(await login(mapped, "n9@example.com", "x"))
+
+
+async def test_requests_without_a_client_address_skip_the_per_ip_limit(
+    limited_app: FastAPI, caplog: pytest.LogCaptureFixture
+) -> None:
+    transport = ASGITransport(app=limited_app, client=None)  # type: ignore[arg-type]
+    with caplog.at_level(logging.WARNING, logger="app.api.deps"):
+        async with AsyncClient(transport=transport, base_url="http://test") as c:
+            for i in range(8):  # more than the per-IP limit of 5
+                assert (await login(c, f"anon{i}@example.com", "x")).status_code == 401
+            # The per-account limit still applies.
+            for _ in range(3):
+                await login(c, "anon-victim@example.com", "x")
+            assert_rate_limited(await login(c, "anon-victim@example.com", "x"))
+
+    warnings = [r for r in caplog.records if "without a client address" in r.getMessage()]
+    assert len(warnings) == 1
 
 
 # --- login: per account -------------------------------------------------------

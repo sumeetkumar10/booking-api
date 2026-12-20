@@ -2,7 +2,7 @@ import logging
 
 import pytest
 
-from app.core.rate_limit import Decision, InMemoryRateLimitStore, RateLimit
+from app.core.rate_limit import Decision, InMemoryRateLimitStore, RateLimit, client_key
 
 
 class FakeClock:
@@ -157,3 +157,34 @@ async def test_mixed_window_lengths_still_expire_correctly(
 def test_max_keys_must_be_positive() -> None:
     with pytest.raises(ValueError, match="max_keys_per_scope"):
         InMemoryRateLimitStore(max_keys_per_scope=0)
+
+
+# --- client keys --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("203.0.113.7", "203.0.113.7"),
+        ("2001:db8:1:2:aaaa:bbbb:cccc:dddd", "2001:db8:1:2::/64"),
+        ("2001:db8:1:2::1", "2001:db8:1:2::/64"),
+        ("2001:db8:1:3::1", "2001:db8:1:3::/64"),
+        ("::ffff:203.0.113.7", "203.0.113.7"),
+        ("fe80::1%eth0", "fe80::/64"),
+        ("testclient", "testclient"),
+        (None, None),
+    ],
+)
+def test_client_key(host: str | None, expected: str | None) -> None:
+    assert client_key(host, ipv6_prefix=64) == expected
+
+
+def test_client_key_uses_the_configured_ipv6_prefix() -> None:
+    assert client_key("2001:db8:1:2::1", ipv6_prefix=56) == "2001:db8:1::/56"
+    assert client_key("2001:db8:1:2::1", ipv6_prefix=128) == "2001:db8:1:2::1/128"
+
+
+def test_long_non_ip_hosts_are_hashed_to_a_fixed_size() -> None:
+    key = client_key("x" * 10_000, ipv6_prefix=64)
+    assert key is not None
+    assert len(key) == 64
