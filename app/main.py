@@ -9,6 +9,7 @@ from app.api.errors import register_exception_handlers
 from app.api.v1.router import api_router
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
+from app.core.rate_limit import InMemoryRateLimitStore
 from app.db.session import create_engine, create_sessionmaker
 
 
@@ -26,6 +27,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.state.engine = engine
     app.state.sessionmaker = create_sessionmaker(engine)
+    app.state.rate_limiter = InMemoryRateLimitStore(
+        max_keys_per_scope=settings.rate_limit_max_keys_per_scope
+    )
 
     if settings.cors_origins:
         app.add_middleware(

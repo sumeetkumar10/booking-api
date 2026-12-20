@@ -5,6 +5,8 @@ from typing import Annotated
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from app.core.rate_limit import RateLimit
+
 
 class Environment(StrEnum):
     LOCAL = "local"
@@ -35,6 +37,18 @@ class Settings(BaseSettings):
 
     cors_origins: Annotated[list[str], NoDecode] = []
 
+    # Brute-force protection for the auth endpoints. Counters live in process memory.
+    rate_limit_enabled: bool = True
+    rate_limit_max_keys_per_scope: int = Field(default=100_000, gt=0)
+    rate_limit_login_per_ip: int = Field(default=10, gt=0)
+    rate_limit_login_per_ip_window_seconds: int = Field(default=60, gt=0)
+    rate_limit_login_per_account: int = Field(default=5, gt=0)
+    rate_limit_login_per_account_window_seconds: int = Field(default=900, gt=0)
+    rate_limit_register_per_ip: int = Field(default=5, gt=0)
+    rate_limit_register_per_ip_window_seconds: int = Field(default=3600, gt=0)
+    rate_limit_refresh_per_ip: int = Field(default=30, gt=0)
+    rate_limit_refresh_per_ip_window_seconds: int = Field(default=60, gt=0)
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def _split_origins(cls, value: object) -> object:
@@ -48,6 +62,28 @@ class Settings(BaseSettings):
         if len(value.get_secret_value()) < 32:
             raise ValueError("JWT_SECRET_KEY must be at least 32 characters")
         return value
+
+    @property
+    def login_ip_rate_limit(self) -> RateLimit:
+        return RateLimit(self.rate_limit_login_per_ip, self.rate_limit_login_per_ip_window_seconds)
+
+    @property
+    def login_account_rate_limit(self) -> RateLimit:
+        return RateLimit(
+            self.rate_limit_login_per_account, self.rate_limit_login_per_account_window_seconds
+        )
+
+    @property
+    def register_ip_rate_limit(self) -> RateLimit:
+        return RateLimit(
+            self.rate_limit_register_per_ip, self.rate_limit_register_per_ip_window_seconds
+        )
+
+    @property
+    def refresh_ip_rate_limit(self) -> RateLimit:
+        return RateLimit(
+            self.rate_limit_refresh_per_ip, self.rate_limit_refresh_per_ip_window_seconds
+        )
 
 
 @lru_cache
