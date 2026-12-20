@@ -1,0 +1,7 @@
+# Development overrides, applied automatically by `docker compose up`.
+services:
+  api:
+    command: ["uvicorn", "--factory", "app.main:create_app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+    volumes:
+      - ./app:/app/app:ro
+      - ./alembic:/app/alembic:ro
